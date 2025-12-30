@@ -1,0 +1,9 @@
+LIBRARY dinput
+EXPORTS
+    DirectInputCreateA      @1
+    DirectInputCreateW      @2
+    DirectInputCreateEx     @3
+    DllCanUnloadNow=Stub_DllCanUnloadNow         @4 PRIVATE
+    DllGetClassObject=Stub_DllGetClassObject     @5 PRIVATE
+    DllRegisterServer=Stub_DllRegisterServer     @6 PRIVATE
+    DllUnregisterServer=Stub_DllUnregisterServer @7 PRIVATE
