@@ -33,6 +33,43 @@ static const GUID GUID_SysMouse    = {0x6F1D2B60,0xD5A0,0x11CF,{0xBF,0xC7,0x44,0
 static const GUID GUID_SysKeyboard = {0x6F1D2B61,0xD5A0,0x11CF,{0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00}};
 
 /* ========================================================================
+ * Mouse Wheel Inertia System
+ *
+ * Converts mouse wheel input to Page Up/Page Down key presses with
+ * momentum/inertia effect for smooth camera zoom in Ground Control II.
+ * ======================================================================== */
+
+/* Configuration (loaded from dinput_inertia.ini) */
+static BOOL g_inertiaEnabled = TRUE;
+static int g_inertiaDecayRate = 80;    /* 1-100: higher = faster decay */
+static int g_inertiaMultiplier = 200;  /* 1-500: velocity multiplier */
+static int g_injectIntervalMs = 4;     /* ms between key injections */
+static BOOL g_reverseWheel = TRUE;     /* reverse wheel direction */
+
+/* Runtime state */
+static LARGE_INTEGER g_perfFreq;       /* QueryPerformanceFrequency result */
+static float g_wheelVelocity = 0.0f;   /* Current wheel momentum */
+static LARGE_INTEGER g_lastWheelTime = {0};
+static int g_pendingKeyPresses = 0;    /* Accumulated key presses to inject */
+static DWORD g_lastKeySequence = 0;    /* Sequence number for injected events */
+static BOOL g_keyIsDown = FALSE;       /* Tracking key down/up state */
+static BYTE g_lastScanCode = 0;        /* Last scan code sent */
+static DWORD g_lastInjectTime = 0;     /* For throttling injection rate */
+
+/* DirectInput keyboard scan codes for zoom */
+#define DIK_PRIOR   0xC9    /* Page Up = Zoom In */
+#define DIK_NEXT    0xD1    /* Page Down = Zoom Out */
+#define DIMOFS_Z    8       /* Mouse wheel axis offset */
+
+/* DIDEVICEOBJECTDATA structure for buffered input */
+typedef struct DIDEVICEOBJECTDATA {
+    DWORD dwOfs;
+    DWORD dwData;
+    DWORD dwTimeStamp;
+    DWORD dwSequence;
+} DIDEVICEOBJECTDATA;
+
+/* ========================================================================
  * Structures
  * ======================================================================== */
 
@@ -200,6 +237,41 @@ static ULONG ReleaseReal(void *pReal) {
     return ((ReleaseFn)vtbl[2])(pReal);
 }
 
+static void LoadInertiaConfig(void) {
+    char path[MAX_PATH];
+    char *lastSlash;
+    int val;
+
+    /* Build path to INI file next to the game executable */
+    GetModuleFileNameA(NULL, path, MAX_PATH);
+    lastSlash = strrchr(path, '\\');
+    if (lastSlash) strcpy(lastSlash + 1, "dinput_inertia.ini");
+    else strcpy(path, "dinput_inertia.ini");
+
+    /* Read settings with defaults */
+    g_inertiaEnabled = GetPrivateProfileIntA("Inertia", "Enabled", 1, path) != 0;
+
+    val = GetPrivateProfileIntA("Inertia", "DecayRate", 80, path);
+    if (val < 1) val = 1; else if (val > 100) val = 100;
+    g_inertiaDecayRate = val;
+
+    val = GetPrivateProfileIntA("Inertia", "Multiplier", 200, path);
+    if (val < 1) val = 1; else if (val > 500) val = 500;
+    g_inertiaMultiplier = val;
+
+    val = GetPrivateProfileIntA("Inertia", "InjectInterval", 4, path);
+    if (val < 0) val = 0; else if (val > 500) val = 500;
+    g_injectIntervalMs = val;
+
+    g_reverseWheel = GetPrivateProfileIntA("Inertia", "ReverseWheel", 1, path) != 0;
+
+    /* Initialize performance counter frequency */
+    QueryPerformanceFrequency(&g_perfFreq);
+
+    LogPrintf("Inertia config: enabled=%d, decay=%d, mult=%d, interval=%d\r\n",
+              g_inertiaEnabled, g_inertiaDecayRate, g_inertiaMultiplier, g_injectIntervalMs);
+}
+
 static BOOL GuidEqual(const GUID *a, const GUID *b) {
     return memcmp(a, b, sizeof(GUID)) == 0;
 }
@@ -307,22 +379,136 @@ static HRESULT WINAPI Device_Unacquire(MyDirectInputDevice *This) {
 }
 
 static HRESULT WINAPI Device_GetDeviceState(MyDirectInputDevice *This, DWORD cbData, void *lpvData) {
+    HRESULT hr = DI_OK;
+
     if (This->pReal) {
         typedef HRESULT (WINAPI *Fn)(void*, DWORD, void*);
         void **vtbl = *(void***)This->pReal;
-        return ((Fn)vtbl[9])(This->pReal, cbData, lpvData);
+        hr = ((Fn)vtbl[9])(This->pReal, cbData, lpvData);
     }
-    return DI_OK;
+
+    if (!g_inertiaEnabled || !lpvData) return hr;
+
+    /* Handle keyboard immediate mode - inject Page Up/Page Down */
+    if (This->deviceType == MYDEVTYPE_KEYBOARD && cbData >= 256 && g_pendingKeyPresses != 0) {
+        BYTE *keys = (BYTE*)lpvData;
+        BYTE scanCode = (g_pendingKeyPresses > 0) ? DIK_PRIOR : DIK_NEXT;
+
+        /* Set the key as pressed */
+        keys[scanCode] = 0x80;
+
+        /* Consume one pending press */
+        if (g_pendingKeyPresses > 0) g_pendingKeyPresses--;
+        else g_pendingKeyPresses++;
+    }
+
+    return hr;
 }
 
 static HRESULT WINAPI Device_GetDeviceData(MyDirectInputDevice *This, DWORD cbData, void *data, DWORD *pNum, DWORD flags) {
+    HRESULT hr = DI_OK;
+    DWORD originalNum = pNum ? *pNum : 0;
+
     if (This->pReal) {
         typedef HRESULT (WINAPI *Fn)(void*, DWORD, void*, DWORD*, DWORD);
         void **vtbl = *(void***)This->pReal;
-        return ((Fn)vtbl[10])(This->pReal, cbData, data, pNum, flags);
+        hr = ((Fn)vtbl[10])(This->pReal, cbData, data, pNum, flags);
+    } else {
+        if (pNum) *pNum = 0;
     }
-    if (pNum) *pNum = 0;
-    return DI_OK;
+
+    if (!g_inertiaEnabled) return hr;
+
+    /* Handle mouse device - capture wheel input and build velocity */
+    if (This->deviceType == MYDEVTYPE_MOUSE && data && pNum && *pNum > 0) {
+        DIDEVICEOBJECTDATA *items = (DIDEVICEOBJECTDATA*)data;
+        DWORD i;
+        LARGE_INTEGER now;
+        float dt;
+        float decayFactor;
+
+        QueryPerformanceCounter(&now);
+
+        /* Calculate delta time */
+        if (g_lastWheelTime.QuadPart > 0 && g_perfFreq.QuadPart > 0) {
+            dt = (float)(now.QuadPart - g_lastWheelTime.QuadPart) / (float)g_perfFreq.QuadPart;
+        } else {
+            dt = 0.016f; /* Assume 60fps initially */
+        }
+        g_lastWheelTime = now;
+
+        /* Apply decay to existing velocity */
+        decayFactor = 1.0f - (g_inertiaDecayRate / 100.0f) * 5.0f * dt;
+        if (decayFactor < 0.0f) decayFactor = 0.0f;
+        g_wheelVelocity *= decayFactor;
+
+        /* Process wheel events - add to velocity */
+        for (i = 0; i < *pNum; i++) {
+            if (items[i].dwOfs == DIMOFS_Z && items[i].dwData != 0) {
+                int delta = (int)items[i].dwData;
+                if (g_reverseWheel) delta = -delta;
+                g_wheelVelocity += (float)delta * (g_inertiaMultiplier / 30.0f);
+                /* Zero out the wheel event - we'll handle it via keyboard */
+                items[i].dwData = 0;
+            }
+        }
+
+        /* Convert velocity to pending key presses (every 60 units = 1 press) */
+        while (g_wheelVelocity >= 60.0f) {
+            g_pendingKeyPresses++;  /* Positive = Page Up (zoom in) */
+            g_wheelVelocity -= 60.0f;
+        }
+        while (g_wheelVelocity <= -60.0f) {
+            g_pendingKeyPresses--;  /* Negative = Page Down (zoom out) */
+            g_wheelVelocity += 60.0f;
+        }
+
+        /* Stop if velocity is tiny */
+        if (g_wheelVelocity > -1.0f && g_wheelVelocity < 1.0f) {
+            g_wheelVelocity = 0.0f;
+        }
+    }
+
+    /* Handle keyboard device - inject Page Up/Page Down for pending presses */
+    if (This->deviceType == MYDEVTYPE_KEYBOARD && data && pNum && originalNum > 0) {
+        DIDEVICEOBJECTDATA *items = (DIDEVICEOBJECTDATA*)data;
+        DWORD maxItems = originalNum;
+        DWORD currentItems = *pNum;
+        DWORD timestamp = GetTickCount();
+
+        /* Inject ONE event at a time (game only requests 1 at a time) */
+        if (g_keyIsDown && currentItems < maxItems) {
+            /* Send key up for the previous key down (immediately after key down) */
+            items[currentItems].dwOfs = g_lastScanCode;
+            items[currentItems].dwData = 0x00;  /* Key released */
+            items[currentItems].dwTimeStamp = timestamp;
+            items[currentItems].dwSequence = ++g_lastKeySequence;
+            currentItems++;
+            g_keyIsDown = FALSE;
+        } else if (g_pendingKeyPresses != 0 && currentItems < maxItems) {
+            /* Throttle: only inject new key down every g_injectIntervalMs */
+            if (timestamp - g_lastInjectTime >= (DWORD)g_injectIntervalMs) {
+                BYTE scanCode = (g_pendingKeyPresses > 0) ? DIK_PRIOR : DIK_NEXT;
+                items[currentItems].dwOfs = scanCode;
+                items[currentItems].dwData = 0x80;  /* Key pressed */
+                items[currentItems].dwTimeStamp = timestamp;
+                items[currentItems].dwSequence = ++g_lastKeySequence;
+                currentItems++;
+
+                g_keyIsDown = TRUE;
+                g_lastScanCode = scanCode;
+                g_lastInjectTime = timestamp;
+
+                /* Consume one pending press */
+                if (g_pendingKeyPresses > 0) g_pendingKeyPresses--;
+                else g_pendingKeyPresses++;
+            }
+        }
+
+        *pNum = currentItems;
+    }
+
+    return hr;
 }
 
 static HRESULT WINAPI Device_SetDataFormat(MyDirectInputDevice *This, const DIDATAFORMAT *df) {
@@ -688,9 +874,11 @@ __declspec(dllexport) HRESULT WINAPI Stub_DllUnregisterServer(void) { return S_O
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     (void)lpvReserved;
+    (void)hinstDLL;
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
         LogWrite("=== DINPUT.DLL loaded ===\r\n");
+        LoadInertiaConfig();
     }
 #ifndef DINPUT_NO_LOGGING
     else if (fdwReason == DLL_PROCESS_DETACH) {

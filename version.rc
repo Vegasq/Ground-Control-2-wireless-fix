@@ -1,0 +1,40 @@
+#include <windows.h>
+
+#define VER_MAJOR 1
+#define VER_MINOR 1
+#define VER_PATCH 0
+#define VER_BUILD 0
+
+#define STRINGIFY2(x) #x
+#define STRINGIFY(x) STRINGIFY2(x)
+#define VER_STRING STRINGIFY(VER_MAJOR) "." STRINGIFY(VER_MINOR) "." STRINGIFY(VER_PATCH) "." STRINGIFY(VER_BUILD)
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     VER_MAJOR, VER_MINOR, VER_PATCH, VER_BUILD
+PRODUCTVERSION  VER_MAJOR, VER_MINOR, VER_PATCH, VER_BUILD
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_DLL
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Mykola Yakovliev"
+            VALUE "FileDescription",  "Ground Control II - Wireless Fix & Smooth Zoom"
+            VALUE "FileVersion",      VER_STRING
+            VALUE "InternalName",     "dinput"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "dinput.dll"
+            VALUE "ProductName",      "GC2 Wireless Fix"
+            VALUE "ProductVersion",   VER_STRING
+            VALUE "Comments",         "Fixes wireless device crash and adds smooth mouse wheel zoom"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

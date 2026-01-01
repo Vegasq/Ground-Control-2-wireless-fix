@@ -26,7 +26,11 @@ if "%BUILD_TYPE%"=="release" (
 )
 
 del /f dinput.dll 2>nul
-cl /nologo /O2 /LD /W3 /D WIN32 /D NDEBUG /D _CRT_SECURE_NO_WARNINGS %EXTRA_FLAGS% dinput_impl.c /Fe:dinput.dll /link /DEF:dinput.def kernel32.lib user32.lib
+
+REM Compile version resource
+rc /nologo version.rc
+
+cl /nologo /O2 /LD /W3 /D WIN32 /D NDEBUG /D _CRT_SECURE_NO_WARNINGS %EXTRA_FLAGS% dinput_impl.c version.res /Fe:dinput.dll /link /DEF:dinput.def kernel32.lib user32.lib
 
 if exist dinput.dll (
     echo SUCCESS: dinput.dll created
